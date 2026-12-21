@@ -1,0 +1,13 @@
+# This repo must never contain application source or credentials.
+*.p8
+*.p12
+*.key
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
+.env
+.env.*
+src/
+*.ipa
+*.pkg
+*.xcarchive
