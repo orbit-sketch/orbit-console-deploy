@@ -38,7 +38,9 @@ defaults:
 
 jobs:
   build:
-    runs-on: macos-26
+    # Intel: Apple-silicon macOS runners are often unavailable on the free tier (jobs wait, then get cancelled);
+    # the other build repos moved to macos-26-intel for the same reason.
+    runs-on: macos-26-intel
     timeout-minutes: 60
     steps:
       - name: Silent logs
@@ -106,7 +108,7 @@ jobs:
         run: |
           # yyDDDHHMM in IST: always increasing, and small enough for a 32-bit bundle version
           echo "BUILD_NUMBER=$(TZ=Asia/Kolkata date +%y%j%H%M)" >> "$GITHUB_ENV"
-          echo "SRC_SHA=$(git -C "$SRC" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "SRC_SHA=$(git -C "$SRC" rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
 
       - name: Signing keychain
         run: |
@@ -161,6 +163,7 @@ jobs:
             -Pcompose.desktop.mac.signing.identity="Vwa Hospitality Private Limited (Z4ATMV87ZF)" \
             -Pcompose.desktop.mac.signing.keychain="$KEYCHAIN" \
             -Porbit.macBuildNumber="$BUILD_NUMBER" \
+            -PorbitBuild="$BUILD_NUMBER" -PorbitSha="$SRC_SHA" \
             -Porbit.macIcon="$RUNNER_TEMP/icon.icns" \
             -Porbit.macProvisioningProfile="$RUNNER_TEMP/embedded.provisionprofile" \
             -Porbit.macRuntimeProvisioningProfile="$RUNNER_TEMP/runtime.provisionprofile"
@@ -179,6 +182,16 @@ jobs:
           printf '%s' "$ASC_KEY_P8_BASE64" | base64 -D > "$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8"
           xcrun altool --upload-app -t macos -f "$PKG" --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
           echo "::notice::Mac build $BUILD_NUMBER ($SRC_SHA) uploaded to TestFlight"
+
+      - name: Tell Orbit about the build
+        # the app compares this with its own build and offers TestFlight
+        if: inputs.upload
+        env:
+          ORBIT_RELEASE_TOKEN: ${{ secrets.ORBIT_RELEASE_TOKEN }}
+          ORBIT_URL: ${{ vars.ORBIT_URL }}
+        run: |
+          curl -fsS --retry 3 -X POST "$ORBIT_URL/api/v2/app/releases" -H "Authorization: Bearer $ORBIT_RELEASE_TOKEN" \
+            -H "X-Orbit-Platform: mac" -H "X-Orbit-Build: $BUILD_NUMBER" -H "X-Orbit-Sha: $SRC_SHA" -o /dev/null
 
       - name: Remove signing material
         if: always()
