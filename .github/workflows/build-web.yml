@@ -1,10 +1,6 @@
-# The Orbit app's web build (Compose Multiplatform, Kotlin/Wasm), sent to Orbit, which serves it at
-# https://orbit.magostays.com/app/ to signed-in console users.
-#
-# Orbit starts this on every push to the source repo's main branch, so the web app updates with no store step. Like
-# the iOS and Mac builds: no source or keys in this repo, the source comes in with a read-only deploy key, and every
-# step's output goes to an encrypted private log. The bundle goes straight to Orbit (checked against its sha256 and
-# the release token there), never to a public artifact.
+# The Orbit app's web build (Expo, react-native-web), served by Orbit at /app/. Runs on every push to the
+# source repo's main branch (Orbit's push webhook starts it). Public repo, private source, silent logs: see
+# build-ios.yml. Open pages are told about the new build over Orbit's event stream and offer a reload.
 name: Build web
 run-name: "Build web · ${{ inputs.correlation || 'manual' }}"
 
@@ -15,20 +11,20 @@ on:
         description: "Source branch/tag/SHA to build"
         default: main
       upload:
-        description: "Send to Orbit (serve it)"
+        description: "Upload the result"
         type: boolean
         default: true
       correlation:
-        description: "Correlation id (set by Orbit; blank when dispatching by hand)"
+        description: "Correlation id (set by the tool that dispatches; blank when dispatching by hand)"
         default: ""
+
+concurrency:
+  group: web-${{ github.ref }}
+  # a newer push replaces an older one still building (Orbit refuses an older build anyway)
+  cancel-in-progress: true
 
 permissions:
   contents: read
-
-concurrency:
-  # the newest push wins: an older build still running is cancelled rather than served after a newer one
-  group: web-${{ github.ref }}
-  cancel-in-progress: true
 
 env:
   SRC: src
@@ -41,7 +37,7 @@ defaults:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - name: Silent logs
         # silent-runs v2: later run steps keep their output in a private, encrypted log
@@ -85,22 +81,16 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
           persist-credentials: false
 
-      - name: Java for Gradle and Kotlin
-        uses: actions/setup-java@v4
+      - name: Node
+        uses: actions/setup-node@v4
         with:
-          distribution: temurin
-          java-version: "25"
+          node-version: "22"
+          # npm's download cache holds public packages only (never build output: fork pull requests can read caches)
+          cache: npm
+          cache-dependency-path: src/package-lock.json
 
-      - name: Gradle caches
-        # Public downloads only (toolchains, the wrapper, dependency jars). Never the Gradle build cache or build
-        # output: a fork's pull request can read this repository's caches, and those would hold private code.
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.gradle/wrapper
-            ~/.gradle/caches/modules-2
-          key: orbit-web-${{ runner.os }}-${{ hashFiles('src/gradle/libs.versions.toml', 'src/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: orbit-web-${{ runner.os }}-
+      - name: Install packages
+        run: cd "$SRC" && npm ci --no-audit --no-fund
 
       - name: Build number and source revision
         run: |
@@ -108,16 +98,18 @@ jobs:
           echo "BUILD_NUMBER=$(TZ=Asia/Kolkata date +%y%j%H%M)" >> "$GITHUB_ENV"
           echo "SRC_SHA=$(git -C "$SRC" rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
 
-      - name: Web bundle
+      - name: Web export
+        env:
+          ORBIT_BUILD: ${{ env.BUILD_NUMBER }}
+          ORBIT_SHA: ${{ env.SRC_SHA }}
+          CI: "1"
         run: |
           cd "$SRC"
-          ./gradlew :composeApp:wasmJsBrowserDistribution --no-daemon --stacktrace \
-            -PorbitBuild="$BUILD_NUMBER" -PorbitSha="$SRC_SHA"
-          dist=composeApp/build/dist/wasmJs/productionExecutable
-          test -f "$dist/index.html"
-          tar -C "$dist" -czf "$RUNNER_TEMP/web.tgz" .
-          sha256sum "$RUNNER_TEMP/web.tgz" | cut -d" " -f1 > "$RUNNER_TEMP/web.sha256"
-          echo "bundle $(du -h "$RUNNER_TEMP/web.tgz" | cut -f1), $(find "$dist" -type f | wc -l) files"
+          npx expo export --platform web --output-dir "$RUNNER_TEMP/web"
+          test -f "$RUNNER_TEMP/web/index.html"
+          grep -q '/app/_expo/' "$RUNNER_TEMP/web/index.html" \
+            || { echo "::error::index.html does not load its scripts from /app/ (experiments.baseUrl)"; exit 1; }
+          du -sh "$RUNNER_TEMP/web"; find "$RUNNER_TEMP/web" -type f | wc -l
 
       - name: Send to Orbit
         if: inputs.upload
@@ -125,17 +117,16 @@ jobs:
           ORBIT_RELEASE_TOKEN: ${{ secrets.ORBIT_RELEASE_TOKEN }}
           ORBIT_URL: ${{ vars.ORBIT_URL }}
         run: |
-          curl -fsS --retry 2 -X POST "$ORBIT_URL/api/v2/app/releases" \
-            -H "Authorization: Bearer $ORBIT_RELEASE_TOKEN" -H "X-Orbit-Platform: web" \
-            -H "X-Orbit-Build: $BUILD_NUMBER" -H "X-Orbit-Sha: $SRC_SHA" \
-            -H "X-Content-SHA256: $(cat "$RUNNER_TEMP/web.sha256")" -H "Content-Type: application/gzip" \
-            --data-binary "@$RUNNER_TEMP/web.tgz" -o /dev/null
+          tar -C "$RUNNER_TEMP/web" -czf "$RUNNER_TEMP/web.tgz" .
+          sum=$(sha256sum "$RUNNER_TEMP/web.tgz" | cut -d' ' -f1)
+          code=$(curl -sS --retry 3 -o "$RUNNER_TEMP/answer.json" -w '%{http_code}' -X POST "$ORBIT_URL/api/v2/app/releases" \
+            -H "Authorization: Bearer $ORBIT_RELEASE_TOKEN" -H "X-Orbit-Platform: web" -H "X-Orbit-Build: $BUILD_NUMBER" \
+            -H "X-Orbit-Sha: $SRC_SHA" -H "X-Content-SHA256: $sum" -H "Content-Type: application/gzip" \
+            --data-binary "@$RUNNER_TEMP/web.tgz")
+          cat "$RUNNER_TEMP/answer.json"; echo
+          [ "$code" = 200 ] || { echo "::error::Orbit answered $code"; exit 1; }
           echo "::notice::web build $BUILD_NUMBER ($SRC_SHA) is live at $ORBIT_URL/app/"
 
-      - name: Remove the bundle
-        if: always()
-        shell: bash
-        run: rm -f "$RUNNER_TEMP/web.tgz" "$RUNNER_TEMP/web.sha256"
       - name: Private log
         # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
         if: always()

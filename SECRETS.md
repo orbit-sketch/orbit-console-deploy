@@ -19,6 +19,7 @@ and public; only non-sensitive values go there.
 | `SOURCE_REPO_SSH_KEY` | private half of the read-only deploy key on `Magostays/orbit-console` |
 | `IOS_DIST_CERT_P12_BASE64`, `IOS_DIST_CERT_PASSWORD` | the team's iOS Distribution certificate (Q3NS779DWG), the one the Mago apps use |
 | `IOS_PROVISIONING_PROFILE_BASE64` | App Store profile "Orbit iOS App Store" for `com.magostays.orbit` |
+| `MAC_*` (five, below) | unused since the app moved to Expo: the iOS build runs on Macs; kept for a native Mac build |
 | `MAC_APP_CERT_P12_BASE64` | Mac App Distribution certificate T26G56R883 ("3rd Party Mac Developer Application") |
 | `MAC_INSTALLER_CERT_P12_BASE64` | Mac Installer Distribution certificate LAPG75XCHR ("3rd Party Mac Developer Installer") |
 | `MAC_CERT_PASSWORD` | password of both Mac `.p12` files |

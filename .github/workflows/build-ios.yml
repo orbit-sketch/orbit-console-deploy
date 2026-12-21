@@ -1,9 +1,12 @@
-# Signed iOS build of the Orbit app, uploaded to TestFlight.
+# Signed iOS build of the Orbit app (Expo), uploaded to TestFlight. The same build runs on Apple-silicon Macs as
+# an iPad app, so there is no separate Mac build.
 #
 # This repository is public so the macOS runner is free; it holds no source and no keys. The private source
 # (vars.SOURCE_REPO) is cloned with a read-only deploy key, signing material comes from encrypted secrets
 # (SECRETS.md), and every step's output goes to an encrypted private log (silent runs): the public log shows
 # exit codes only. The build is not kept as an artifact here; it goes straight to App Store Connect.
+# A TestFlight build is needed only when native code changes; JavaScript changes reach phones as over-the-air
+# updates (publish-update.yml). No EAS and no Expo services: expo prebuild, CocoaPods and Xcode only.
 name: Build iOS
 run-name: "Build iOS · ${{ inputs.correlation || 'manual' }}"
 
@@ -14,19 +17,24 @@ on:
         description: "Source branch/tag/SHA to build"
         default: main
       upload:
-        description: "Upload to TestFlight"
+        description: "Upload the result"
         type: boolean
         default: true
       correlation:
         description: "Correlation id (set by the tool that dispatches; blank when dispatching by hand)"
         default: ""
-
-permissions:
-  contents: read
+      runner:
+        description: "macOS runner image"
+        type: choice
+        options: [macos-26-intel, macos-26, macos-15]
+        default: macos-26-intel
 
 concurrency:
   group: ios-${{ github.ref }}
   cancel-in-progress: false
+
+permissions:
+  contents: read
 
 env:
   SRC: src
@@ -38,10 +46,9 @@ defaults:
 
 jobs:
   build:
-    # Apple silicon only: Kotlin/Native 2.5 does not run on Intel Macs (it disables the iOS targets there, and the
-    # Xcode build fails with "embedAndSignAppleFrameworkForXcode not found"). Free arm64 runners are sometimes
-    # unavailable; then the job is cancelled after about 15 minutes and has to be started again.
-    runs-on: macos-26
+    # React Native builds on Intel and Apple-silicon Macs alike; free Apple-silicon runners are often unavailable
+    # to this account, so Intel is the default.
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 90
     steps:
       - name: Silent logs
@@ -86,24 +93,16 @@ jobs:
           ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
           persist-credentials: false
 
-      - name: Java for Gradle and Kotlin
-        uses: actions/setup-java@v4
+      - name: Node
+        uses: actions/setup-node@v4
         with:
-          distribution: temurin
-          java-version: "25"
+          node-version: "22"
+          # npm's download cache holds public packages only (never build output: fork pull requests can read caches)
+          cache: npm
+          cache-dependency-path: src/package-lock.json
 
-      - name: Kotlin/Native and Gradle caches
-        # Public downloads only (toolchains, the wrapper, dependency jars). Never the Gradle build cache or build
-        # output: a fork's pull request can read this repository's caches, and those would hold private code.
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.konan/dependencies
-            ~/.konan/kotlin-native-prebuilt-*
-            ~/.gradle/wrapper
-            ~/.gradle/caches/modules-2
-          key: orbit-${{ runner.os }}-${{ hashFiles('src/gradle/libs.versions.toml', 'src/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: orbit-${{ runner.os }}-
+      - name: Install packages
+        run: cd "$SRC" && npm ci --no-audit --no-fund
 
       - name: Build number and source revision
         run: |
@@ -145,25 +144,52 @@ jobs:
 
       - name: Xcode
         run: |
-          xcode=$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -1)
-          [ -n "$xcode" ] && sudo xcode-select -s "$xcode/Contents/Developer"
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          [ -n "$xcode" ] || { echo "::error::no Xcode 26 on this runner (the app targets iOS 26)"; exit 1; }
+          sudo xcode-select -s "$xcode/Contents/Developer"
           xcodebuild -version
-          brew install xcodegen
+          pod --version
+
+      - name: Native project
+        env:
+          ORBIT_BUILD: ${{ env.BUILD_NUMBER }}
+          ORBIT_SHA: ${{ env.SRC_SHA }}
+          CI: "1"
+        run: |
+          cd "$SRC"
+          npx expo prebuild --platform ios --clean --no-install
+          cd ios && pod install
+          ws=$(ls -d *.xcworkspace | head -1); scheme=${ws%.xcworkspace}
+          echo "WORKSPACE=$SRC/ios/$ws" >> "$GITHUB_ENV"
+          echo "SCHEME=$scheme" >> "$GITHUB_ENV"
+          # manual signing on the app target only (the pods' own targets are not signed separately)
+          ruby -rxcodeproj -e '
+            project = Xcodeproj::Project.open(ARGV[0])
+            app = project.targets.find { |t| t.product_type == "com.apple.product-type.application" }
+            app.build_configurations.each do |c|
+              s = c.build_settings
+              s["CODE_SIGN_STYLE"] = "Manual"; s["DEVELOPMENT_TEAM"] = "Z4ATMV87ZF"
+              s["CODE_SIGN_IDENTITY"] = "iPhone Distribution"; s["CODE_SIGN_IDENTITY[sdk=iphoneos*]"] = "iPhone Distribution"
+              s["PROVISIONING_PROFILE_SPECIFIER"] = ARGV[1]; s["CURRENT_PROJECT_VERSION"] = ARGV[2]
+            end
+            project.save' "$scheme.xcodeproj" "$PROFILE_NAME" "$BUILD_NUMBER"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$scheme/Info.plist" 2>/dev/null || true
 
       - name: Archive
         env:
-          ORG_GRADLE_PROJECT_orbitBuild: ${{ env.BUILD_NUMBER }}
-          ORG_GRADLE_PROJECT_orbitSha: ${{ env.SRC_SHA }}
+          ORBIT_BUILD: ${{ env.BUILD_NUMBER }}
+          ORBIT_SHA: ${{ env.SRC_SHA }}
+          CI: "1"
         run: |
-          cd "$SRC/iosApp" && xcodegen generate && cd ..
-          xcodebuild archive \
-            -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Release \
-            -sdk iphoneos -destination 'generic/platform=iOS' \
-            -archivePath "$RUNNER_TEMP/Orbit.xcarchive" \
-            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=Z4ATMV87ZF \
-            CODE_SIGN_IDENTITY="iPhone Distribution" PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
-            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN" \
-            CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
+          xcodebuild archive -workspace "$WORKSPACE" -scheme "$SCHEME" -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Orbit.xcarchive" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN"
+          app=$(ls -d "$RUNNER_TEMP/Orbit.xcarchive/Products/Applications/"*.app)
+          echo "bundle $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" \
+            "build $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" \
+            "min iOS $(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$app/Info.plist")"
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" = "$BUILD_NUMBER" ] \
+            || { echo "::error::the archive's build number is not $BUILD_NUMBER"; exit 1; }
 
       - name: Export the store build
         run: |
