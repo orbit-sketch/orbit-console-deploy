@@ -38,9 +38,10 @@ defaults:
 
 jobs:
   build:
-    # Intel: Apple-silicon macOS runners are often unavailable on the free tier (jobs wait, then get cancelled);
-    # the other build repos moved to macos-26-intel for the same reason.
-    runs-on: macos-26-intel
+    # Apple silicon only: Kotlin/Native 2.5 does not run on Intel Macs (it disables the iOS targets there, and the
+    # Xcode build fails with "embedAndSignAppleFrameworkForXcode not found"). Free arm64 runners are sometimes
+    # unavailable; then the job is cancelled after about 15 minutes and has to be started again.
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Silent logs

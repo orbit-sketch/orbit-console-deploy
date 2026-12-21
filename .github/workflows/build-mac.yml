@@ -13,6 +13,11 @@ on:
       ref:
         description: "Source branch/tag/SHA to build"
         default: main
+      runner:
+        description: "macOS runner: macos-26 (Apple silicon, the app runs natively) or macos-26-intel (fallback when no arm64 runner is free; the app then runs under Rosetta)"
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
       upload:
         description: "Upload to TestFlight"
         type: boolean
@@ -38,9 +43,8 @@ defaults:
 
 jobs:
   build:
-    # Intel: Apple-silicon macOS runners are often unavailable on the free tier (jobs wait, then get cancelled);
-    # the other build repos moved to macos-26-intel for the same reason.
-    runs-on: macos-26-intel
+    # The bundled JVM is the runner's architecture, so the app is arm64 on macos-26 and x86_64 on macos-26-intel.
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
     steps:
       - name: Silent logs
@@ -155,10 +159,10 @@ jobs:
           done
           iconutil -c icns "$set" -o "$RUNNER_TEMP/icon.icns"
 
-      - name: Store package
+      - name: Signed app
         run: |
           cd "$SRC"
-          ./gradlew :app:desktop:packagePkg --no-daemon --stacktrace \
+          ./gradlew :app:desktop:createDistributable --no-daemon --stacktrace \
             -Pcompose.desktop.mac.sign=true \
             -Pcompose.desktop.mac.signing.identity="Vwa Hospitality Private Limited (Z4ATMV87ZF)" \
             -Pcompose.desktop.mac.signing.keychain="$KEYCHAIN" \
@@ -167,9 +171,31 @@ jobs:
             -Porbit.macIcon="$RUNNER_TEMP/icon.icns" \
             -Porbit.macProvisioningProfile="$RUNNER_TEMP/embedded.provisionprofile" \
             -Porbit.macRuntimeProvisioningProfile="$RUNNER_TEMP/runtime.provisionprofile"
-          pkg=$(ls app/desktop/build/compose/binaries/main/pkg/*.pkg)
+          app="$PWD/app/desktop/build/compose/binaries/main/app/Orbit.app"
+          test -f "$app/Contents/embedded.provisionprofile" || { echo "::error::the app has no provisioning profile"; exit 1; }
+          test -f "$app/Contents/runtime/Contents/embedded.provisionprofile" || { echo "::error::the bundled JVM has no provisioning profile"; exit 1; }
+          codesign --verify --deep --strict "$app"
+          codesign -d --entitlements - "$app" | grep -q com.apple.security.app-sandbox || { echo "::error::the app is not sandboxed"; exit 1; }
+          lipo -archs "$app/Contents/MacOS/Orbit"
+          /usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist"
+          echo "APP=$app" >> "$GITHUB_ENV"
+
+      - name: Store package
+        # Built here with productbuild, not Compose's packagePkg: jpackage writes macOS 10.11 as the installer's
+        # minimum while the app says 13.0, and App Store Connect refuses the mismatch (error 90264).
+        run: |
+          min=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")
+          cat > "$RUNNER_TEMP/product.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict><key>os</key><array><string>$min</string></array></dict></plist>
+          PLIST
+          pkg="$RUNNER_TEMP/Orbit-$BUILD_NUMBER.pkg"
+          productbuild --component "$APP" /Applications --product "$RUNNER_TEMP/product.plist" \
+            --sign "3rd Party Mac Developer Installer: Vwa Hospitality Private Limited (Z4ATMV87ZF)" \
+            --keychain "$KEYCHAIN" "$pkg"
           pkgutil --check-signature "$pkg"
-          echo "PKG=$PWD/$pkg" >> "$GITHUB_ENV"
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
 
       - name: Upload to TestFlight
         if: inputs.upload
@@ -198,7 +224,7 @@ jobs:
         shell: bash
         run: |
           security delete-keychain "$RUNNER_TEMP/orbit.keychain-db" 2>/dev/null || true
-          rm -rf "$HOME/.appstoreconnect" "$RUNNER_TEMP"/*.provisionprofile "$RUNNER_TEMP"/*.p12 || true
+          rm -rf "$HOME/.appstoreconnect" "$RUNNER_TEMP"/*.provisionprofile "$RUNNER_TEMP"/*.p12 "$RUNNER_TEMP"/*.pkg || true
       - name: Private log
         # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
         if: always()
