@@ -26,6 +26,7 @@ and public; only non-sensitive values go there.
 | `MAC_PROVISIONING_PROFILE_BASE64` | Mac App Store profile "Orbit Mac App Store" for `com.magostays.orbit` |
 | `MAC_RUNTIME_PROVISIONING_PROFILE_BASE64` | Mac App Store profile for the bundled JVM, App ID `com.oracle.java.com.magostays.orbit` |
 | `ORBIT_RELEASE_TOKEN` | Orbit's release token (`/root/.config/orbit/app-release-token` on slack-orbit; `orbit_app.py token` makes a new one) |
+| `ORBIT_UPDATE_KEY` | the header the app sends with update checks (orbit.json `app.update_key` on slack-orbit); read by app.config.ts at prebuild and export |
 | `ASC_KEY_ID`, `ASC_ISSUER_ID`, `ASC_KEY_P8_BASE64` | App Store Connect API key "Orbit TestFlight" (App Manager), for the upload |
 
 The originals are on inf in `/root/.appstoreconnect/signing/orbit-20261221/` and `/root/.ios-signing/mago-app/`

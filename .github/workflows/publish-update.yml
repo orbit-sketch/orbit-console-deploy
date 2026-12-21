@@ -100,6 +100,7 @@ jobs:
 
       - name: Update bundle
         env:
+          ORBIT_UPDATE_KEY: ${{ secrets.ORBIT_UPDATE_KEY }}   # the app sends it with update checks
           ORBIT_BUILD: ${{ env.BUILD_NUMBER }}
           ORBIT_SHA: ${{ env.SRC_SHA }}
           CI: "1"
