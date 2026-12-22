@@ -45,7 +45,153 @@ defaults:
     shell: silent {0}
 
 jobs:
+  # Builds on Apple's Xcode Cloud (Xcode 27) when the repository variable IOS_BUILDER is "xcode-cloud". This job
+  # only hands the job over and waits: it commits job.env to the xcode-cloud branch, which starts the workflow in
+  # App Store Connect. Xcode Cloud builds, signs and puts the app in the build storage under this run's number.
+  # A commit without the iOS 27 start-up fix would close as soon as it is opened, so it goes to the job below.
+  xcode-cloud:
+    runs-on: ubuntu-latest
+    outputs:
+      handled: ${{ steps.choose.outputs.handled }}
+      artifact: ${{ steps.build.outputs.artifact }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    permissions:
+      contents: write
+      checks: read
+      statuses: read
+    steps:
+      - name: Check out app source (private, read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_REPO_SSH_KEY }}
+          path: ${{ env.SRC }}
+          persist-credentials: false
+
+      - name: Choose where to build
+        id: choose
+        env:
+          BUILDER: ${{ vars.IOS_BUILDER }}
+          UPLOAD: ${{ toJSON(inputs.upload) }}
+        run: |
+          set -euo pipefail
+          expo="$(jq -r '.dependencies.expo // "0"' "$SRC/package.json" | grep -oE '[0-9]+' | head -1)"
+          ready=false
+          if [ "${expo:-0}" -ge 58 ] || grep -qE 'withIosSceneLifecycle|enableSceneSupport' "$SRC"/app.json "$SRC"/app.config.* 2>/dev/null; then ready=true; fi
+          handled=false; [ "$BUILDER" = xcode-cloud ] && [ "$ready" = true ] && handled=true
+          [ "$UPLOAD" != false ] || handled=false  # Xcode Cloud always sends the app to Apple
+          echo "builder=${BUILDER:-github} ready for iOS 27=$ready -> Xcode Cloud: $handled"
+          echo "handled=$handled" >> "$GITHUB_OUTPUT"
+          if [ "$BUILDER" = xcode-cloud ] && [ "$ready" = false ]; then
+            echo "::warning::This commit has no iOS 27 start-up fix (withIosSceneLifecycle), so it is built on a GitHub Mac with Xcode 26."
+          fi
+
+      - name: Check out the Xcode Cloud branch
+        if: steps.choose.outputs.handled == 'true'
+        uses: actions/checkout@v4
+        with:
+          ref: xcode-cloud
+          path: cloud
+
+      - name: Build with Xcode Cloud
+        id: build
+        if: steps.choose.outputs.handled == 'true'
+        env:
+          PROFILE: ${{ inputs.profile || 'release' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::bad profile name"; exit 1; }
+          revision="$(git -C "$SRC" rev-parse HEAD)"; rm -rf "$SRC"
+          stamp="$(TZ=Asia/Kolkata date '+%Y%m%d-%H%M-IST')"
+          app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
+          name="${app}-ios-${stamp}-run${GITHUB_RUN_NUMBER}.ipa"
+          echo "ARTIFACT_NAME=$name" >> "$GITHUB_ENV"
+          echo "artifact=$name" >> "$GITHUB_OUTPUT"
+          cd cloud
+          printf '%s\n' "SOURCE_REF=$revision" "PROFILE=$PROFILE" "APP_RELEASE_STAMP=$stamp" "ARTIFACT_NAME=$name" > job.env
+          git config user.name Orbit
+          git config user.email 371393896+orbit-sketch@users.noreply.github.com
+          git commit -qam "Build $PROFILE ${revision:0:9} (run $GITHUB_RUN_NUMBER)"
+          git push -q origin HEAD:xcode-cloud
+          commit="$(git rev-parse HEAD)"
+          echo "job $commit handed to Xcode Cloud"
+
+          api="repos/$GITHUB_REPOSITORY/commits/$commit"
+          started=$SECONDS; last=""
+          while :; do
+            sleep 30
+            state="$(gh api "$api/check-runs" --jq '[.check_runs[]|select(.app.slug=="xcode-cloud")]|if length==0 then "none" elif any(.status!="completed") then "running" elif all(.conclusion=="success" or .conclusion=="neutral") then "success" else "failure" end' 2>/dev/null || echo unknown)"
+            [ "$state" = "$last" ] || echo "$(date -u +%H:%M:%S) Xcode Cloud: $state"; last="$state"
+            case "$state" in
+              success) break ;;
+              failure) echo "::error::Xcode Cloud did not finish this build: either the build failed or Apple refused the app (for example a version number that is already live). The reason is in App Store Connect, Xcode Cloud tab of the app."; exit 1 ;;
+              none) [ $((SECONDS - started)) -lt 1200 ] || { echo "::error::Xcode Cloud did not start within 20 minutes. Check the workflow and the monthly hours in App Store Connect."; exit 1; } ;;
+            esac
+          done
+
+      - name: Check that the build reached private storage
+        if: steps.choose.outputs.handled == 'true'
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS || secrets.RCLONE_CONFIG_ONEDRIVE }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq rclone >/dev/null
+          conf="$RUNNER_TEMP/rclone.conf"; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
+          app="${GITHUB_REPOSITORY##*/}"; app="${app%-deploy}"
+          for n in 1 2 3 4 5 6; do
+            sha="$(rclone --config "$conf" cat "builds:${app}/ios/${ARTIFACT_NAME}.sha256" 2>/dev/null | cut -d' ' -f1 || true)"
+            [ -n "$sha" ] && break; sleep 10
+          done
+          size="$(rclone --config "$conf" lsf --format s "builds:${app}/ios/${ARTIFACT_NAME}" 2>/dev/null || true)"
+          rm -f "$conf"
+          [ -n "$sha" ] && [ -n "$size" ] || { echo "::error::Xcode Cloud finished but $ARTIFACT_NAME is not in the build storage."; exit 1; }
+          echo "stored $ARTIFACT_NAME, $size bytes, sha256 $sha"
+
+  # The app compares its own build number with this one and offers TestFlight. Xcode Cloud chooses the number,
+  # so it is read from the finished app.
+  tell-orbit:
+    needs: xcode-cloud
+    if: needs.xcode-cloud.outputs.handled == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Tell Orbit about the build
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS }}
+          ARTIFACT_NAME: ${{ needs.xcode-cloud.outputs.artifact }}
+          ORBIT_RELEASE_TOKEN: ${{ secrets.ORBIT_RELEASE_TOKEN }}
+          ORBIT_URL: ${{ vars.ORBIT_URL }}
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq rclone >/dev/null
+          conf="$RUNNER_TEMP/rclone.conf"; (umask 077; printf '%s' "$RCLONE_CONF" > "$conf")
+          rclone --config "$conf" copyto "builds:orbit-console/ios/$ARTIFACT_NAME" "$RUNNER_TEMP/app.ipa"
+          rm -f "$conf"
+          read -r build sha < <(python3 - "$RUNNER_TEMP/app.ipa" <<'PY'
+          import json, plistlib, re, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = z.namelist()
+              info = plistlib.loads(z.read(next(n for n in names if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', n))))
+              config = json.loads(z.read(next(n for n in names if n.endswith('EXConstants.bundle/app.config'))))
+          print(info['CFBundleVersion'], config['extra']['orbitSha'])
+          PY
+          )
+          rm -f "$RUNNER_TEMP/app.ipa"
+          curl -fsS --retry 3 -X POST "$ORBIT_URL/api/v2/app/releases" -H "Authorization: Bearer $ORBIT_RELEASE_TOKEN" \
+            -H "X-Orbit-Platform: ios" -H "X-Orbit-Build: $build" -H "X-Orbit-Sha: $sha" -o /dev/null
+          echo "told Orbit about iPhone build $build ($sha)"
+
   build:
+    needs: xcode-cloud
+    if: needs.xcode-cloud.outputs.handled != 'true'
     # React Native builds on Intel and Apple-silicon Macs alike; free Apple-silicon runners are often unavailable
     # to this account, so Intel is the default.
     runs-on: ${{ inputs.runner || 'macos-26-intel' }}
