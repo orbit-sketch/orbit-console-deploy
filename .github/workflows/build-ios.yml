@@ -163,17 +163,16 @@ jobs:
     needs: xcode-cloud
     if: needs.xcode-cloud.outputs.handled == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 50
     defaults:
       run:
         shell: bash
     steps:
-      - name: Tell Orbit about the build
+      - name: Read the build number
+        id: read
         env:
           RCLONE_CONF: ${{ secrets.RCLONE_CONFIG_BUILDS }}
           ARTIFACT_NAME: ${{ needs.xcode-cloud.outputs.artifact }}
-          ORBIT_RELEASE_TOKEN: ${{ secrets.ORBIT_RELEASE_TOKEN }}
-          ORBIT_URL: ${{ vars.ORBIT_URL }}
         run: |
           set -euo pipefail
           # Pinned and with time limits: an apt-get here once hung for minutes after the app was already stored.
@@ -194,9 +193,68 @@ jobs:
           PY
           )
           rm -f "$RUNNER_TEMP/app.ipa"
+          echo "build=$build" >> "$GITHUB_OUTPUT"; echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # Xcode Cloud uploads the app but does not hand it to testers (its Release workflow has no TestFlight step),
+      # so a build sat in App Store Connect while the app already announced it. Wait for Apple to finish processing,
+      # give it to every internal tester group, and only then tell Orbit, so the app never offers a build that
+      # TestFlight does not show.
+      - name: Give the build to the TestFlight testers
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
+          ASC_APP_ID: '6850224062'
+          BUILD: ${{ steps.read.outputs.build }}
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check 'PyJWT==2.10.1' 'cryptography==44.0.2'
+          timeout 2400 python3 - <<'PY'
+          import base64, json, os, time, urllib.request
+          import jwt
+          key = base64.b64decode(os.environ["ASC_KEY_P8_BASE64"]).decode()
+          app, build = os.environ["ASC_APP_ID"], os.environ["BUILD"]
+
+          def call(method, path, body=None):
+              token = jwt.encode({"iss": os.environ["ASC_ISSUER_ID"], "exp": int(time.time()) + 1200, "aud": "appstoreconnect-v1"},
+                                 key, algorithm="ES256", headers={"kid": os.environ["ASC_KEY_ID"], "typ": "JWT"})
+              req = urllib.request.Request("https://api.appstoreconnect.apple.com" + path, method=method,
+                                           data=json.dumps(body).encode() if body else None,
+                                           headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=60) as r:
+                  raw = r.read()
+                  return json.loads(raw) if raw else {}
+
+          started = time.time()
+          while True:
+              found = call("GET", f"/v1/builds?filter[app]={app}&filter[version]={build}&limit=1")["data"]
+              state = found[0]["attributes"]["processingState"] if found else "not uploaded yet"
+              print(f"{int(time.time() - started)}s build {build}: {state}", flush=True)
+              if state == "VALID":
+                  break
+              if state in ("FAILED", "INVALID"):
+                  raise SystemExit(f"::error::Apple refused build {build} ({state}); the reason is in App Store Connect, TestFlight tab.")
+              time.sleep(30)
+          build_id = found[0]["id"]
+          groups = [g for g in call("GET", f"/v1/apps/{app}/betaGroups?limit=50")["data"] if g["attributes"].get("isInternalGroup")]
+          if not groups:
+              raise SystemExit("::error::the app has no internal TestFlight group to give the build to")
+          for g in groups:
+              call("POST", f"/v1/betaGroups/{g['id']}/relationships/builds", {"data": [{"type": "builds", "id": build_id}]})
+              print("added to", g["attributes"]["name"], flush=True)
+          PY
+
+      - name: Tell Orbit
+        env:
+          ORBIT_RELEASE_TOKEN: ${{ secrets.ORBIT_RELEASE_TOKEN }}
+          ORBIT_URL: ${{ vars.ORBIT_URL }}
+          BUILD: ${{ steps.read.outputs.build }}
+          SHA: ${{ steps.read.outputs.sha }}
+        run: |
+          set -euo pipefail
           curl -fsS --retry 3 -X POST "$ORBIT_URL/api/v2/app/releases" -H "Authorization: Bearer $ORBIT_RELEASE_TOKEN" \
-            -H "X-Orbit-Platform: ios" -H "X-Orbit-Build: $build" -H "X-Orbit-Sha: $sha" -o /dev/null
-          echo "told Orbit about iPhone build $build ($sha)"
+            -H "X-Orbit-Platform: ios" -H "X-Orbit-Build: $BUILD" -H "X-Orbit-Sha: $SHA" -o /dev/null
+          echo "told Orbit about iPhone build $BUILD ($SHA)"
 
   build:
     needs: xcode-cloud
