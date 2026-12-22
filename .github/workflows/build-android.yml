@@ -182,7 +182,9 @@ jobs:
           print("release signing set in", p)
           PY
           # Phones are arm64; x86_64 is for the emulator check below.
-          echo "reactNativeArchitectures=arm64-v8a,x86_64" >> gradle.properties
+          # (gradle.properties may end without a newline: start a new line first)
+          printf '\nreactNativeArchitectures=arm64-v8a,x86_64\n' >> gradle.properties
+          grep -n "^reactNativeArchitectures\|watchedDirectories" gradle.properties
           grep -E "applicationId|versionCode" app/build.gradle* || true
 
       - name: Build APK and App Bundle
