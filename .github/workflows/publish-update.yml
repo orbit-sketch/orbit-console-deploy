@@ -1,4 +1,4 @@
-# Over-the-air update of the Orbit app: the JavaScript bundle and assets for iOS, built with `expo export` and
+# Over-the-air update of the Orbit app: the JavaScript bundles and assets for iOS and Android, built with `expo export` and
 # sent to Orbit, which offers it to installed apps of the same runtime version (Expo Updates protocol; the app's
 # updates.url points at Orbit). Runs on every push to the source repo's main branch. No EAS and no Expo services.
 name: Publish update
@@ -106,7 +106,7 @@ jobs:
           CI: "1"
         run: |
           cd "$SRC"
-          npx expo export --platform ios --output-dir "$RUNNER_TEMP/update"
+          npx expo export --platform ios --platform android --output-dir "$RUNNER_TEMP/update"
           npx expo config --json --type public > "$RUNNER_TEMP/update/expoConfig.json"
           # the runtime version the installed app reports (policy appVersion: the app's version)
           rt=$(node -e 'const c=require(process.argv[1]); const r=c.runtimeVersion;

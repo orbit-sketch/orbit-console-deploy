@@ -3,17 +3,18 @@
 Build harness for the Orbit app (source: the private `Magostays/orbit-console`). Public so that macOS runners
 are free; it holds no source and no keys. Same pattern as the other `orbit-sketch/*-deploy` repos.
 
-The app is an Expo (React Native) app. No EAS and no Expo services: `expo prebuild`, CocoaPods and Xcode build it
-here, and Orbit itself serves its over-the-air updates.
+The app is an Expo (React Native) app. No EAS and no Expo services: `expo prebuild`, CocoaPods and Xcode (iOS) and
+Gradle (Android) build it here, and Orbit itself serves its over-the-air updates.
 
 | Workflow | Builds | Goes to |
 |---|---|---|
 | `Build web` (`build-web.yml`) | `expo export --platform web` | Orbit, served at https://orbit.magostays.com/app/ |
-| `Publish update` (`publish-update.yml`) | `expo export --platform ios`: the JavaScript bundle and assets | Orbit, offered to installed apps of the same runtime version |
+| `Publish update` (`publish-update.yml`) | `expo export --platform ios --platform android`: the JavaScript bundles and assets | Orbit, offered to installed apps of the same runtime version |
 | `Build iOS` (`build-ios.yml`) | Release archive, signed for the App Store (also runs on Apple-silicon Macs as an iPad app) | TestFlight |
+| `Build Android` (`build-android.yml`) | Release APK and App Bundle, signed with the Orbit upload key, opened on an emulator first | R2 `app-builds/orbit-console/android/` (dl portal) and Google Play internal testing |
 
 Orbit starts them from the source repo's push webhook: the web build and the update on every push to `main`, the
-iOS build too when a pushed commit says `[ship]`. By hand (`workflow_dispatch`, inputs `ref`, `upload`,
+iOS and Android builds too when a pushed commit says `[ship]` (`[ship ios]` or `[ship android]` builds one). By hand (`workflow_dispatch`, inputs `ref`, `upload`,
 `correlation`; iOS also `runner`):
 
     gh workflow run build-ios.yml -R orbit-sketch/orbit-console-deploy -f ref=main
