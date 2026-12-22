@@ -30,10 +30,23 @@ def main(key_file, package, aab, name):
         bundle = ok(s.post(f"{UPLOAD}/{package}/edits/{edit}/bundles", params={"uploadType": "media"}, data=f,
                            headers={"Content-Type": "application/octet-stream"}, timeout=600), "the bundle")
     code = bundle["versionCode"]
-    ok(s.put(f"{API}/{package}/edits/{edit}/tracks/internal", json={"track": "internal", "releases": [
-        {"name": name[:50], "versionCodes": [str(code)], "status": "completed"}]}), "the internal track")
+
+    def track(status):
+        return s.put(f"{API}/{package}/edits/{edit}/tracks/internal", json={"track": "internal", "releases": [
+            {"name": name[:50], "versionCodes": [str(code)], "status": status}]})
+
+    r = track("completed")
+    status = "completed"
+    if r.status_code == 400 and "draft" in r.text.lower():
+        # An app that was never published takes draft releases only; its first rollout is done in Play Console.
+        r, status = track("draft"), "draft"
+    ok(r, "the internal track")
     ok(s.post(f"{API}/{package}/edits/{edit}:commit"), "the commit")
-    print(f"::notice::Google Play internal testing has versionCode {code} ({name})")
+    if status == "draft":
+        print(f"::warning::versionCode {code} is a draft on internal testing: the app is not published yet, roll the first "
+              "release out in Play Console")
+    else:
+        print(f"::notice::Google Play internal testing has versionCode {code} ({name})")
 
 
 if __name__ == "__main__":

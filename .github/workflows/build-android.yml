@@ -214,17 +214,20 @@ jobs:
         env:
           EXPECTED: ${{ vars.EXPECTED_SIGNING_SHA1 }}
         run: |
-          bt=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          certs=$("$bt/apksigner" verify --print-certs "$RUNNER_TEMP/orbit.apk")
-          apk=$(printf '%s\n' "$certs" | sed -n 's/^Signer #1 certificate SHA-1 digest: //p' | tr -d ' :' | tr a-f A-F)
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          echo "build tools $bt"
+          "$bt/apksigner" verify --print-certs "$RUNNER_TEMP/orbit.apk" > "$RUNNER_TEMP/certs.txt" 2>&1 \
+            || { cat "$RUNNER_TEMP/certs.txt"; echo "::error::the APK does not verify"; exit 1; }
+          cat "$RUNNER_TEMP/certs.txt"
+          apk=$(grep -i "certificate SHA-1 digest" "$RUNNER_TEMP/certs.txt" | head -1 | sed 's/.*digest: *//' | tr -d ' :\r' | tr a-f A-F)
           aab=$(keytool -printcert -jarfile "$RUNNER_TEMP/orbit.aab" | grep -m1 'SHA1:' | cut -d: -f2- | tr -d ' :' | tr a-f A-F)
           want=$(printf '%s' "$EXPECTED" | tr -d ' :' | tr a-f A-F)
           echo "apk $apk aab $aab want $want"
           [ -n "$want" ] && [ "$apk" = "$want" ] && [ "$aab" = "$want" ] || { echo "::error::the build is not signed with the Orbit upload key"; exit 1; }
-          badging=$("$bt/aapt2" dump badging "$RUNNER_TEMP/orbit.apk" | head -1)
+          badging=$("${bt}aapt2" dump badging "$RUNNER_TEMP/orbit.apk" | head -1)
           echo "$badging"
           echo "$badging" | grep -q "name='$PACKAGE' versionCode='$BUILD_NUMBER'" || { echo "::error::unexpected package or versionCode: $badging"; exit 1; }
-          echo "AAPT_BIN=$bt/aapt2" >> "$GITHUB_ENV"
+          echo "AAPT_BIN=${bt}aapt2" >> "$GITHUB_ENV"
 
       - name: KVM for the emulator
         shell: bash
@@ -267,8 +270,9 @@ jobs:
         run: |
           umask 077
           printf '%s' "$PLAY_SA_B64" | base64 -d > "$RUNNER_TEMP/play.json"
-          python3 -m pip install --quiet --disable-pip-version-check google-auth requests
-          python3 "$GITHUB_WORKSPACE/.github/scripts/play_internal.py" "$RUNNER_TEMP/play.json" "$PACKAGE" "$RUNNER_TEMP/orbit.aab" \
+          python3 -m venv "$RUNNER_TEMP/play-venv"
+          "$RUNNER_TEMP/play-venv/bin/pip" install --quiet --disable-pip-version-check google-auth requests
+          "$RUNNER_TEMP/play-venv/bin/python" "$GITHUB_WORKSPACE/.github/scripts/play_internal.py" "$RUNNER_TEMP/play.json" "$PACKAGE" "$RUNNER_TEMP/orbit.aab" \
             "Orbit build $BUILD_NUMBER ($SRC_SHA)"
           rm -f "$RUNNER_TEMP/play.json"
 
