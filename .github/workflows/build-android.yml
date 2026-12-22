@@ -196,7 +196,14 @@ jobs:
           NODE_ENV: production
         run: |
           cd "$SRC/android"
-          ./gradlew --no-daemon assembleRelease bundleRelease
+          # --info names every command Gradle runs; on failure the failing one and its error go to the private log
+          if ! ./gradlew --no-daemon --stacktrace --info assembleRelease bundleRelease > "$RUNNER_TEMP/gradle.log" 2>&1; then
+            grep -n "Starting process 'command\|Command: \|What went wrong\|Caused by\|Error: \|Cannot find module\|code: '" "$RUNNER_TEMP/gradle.log" | tail -80
+            grep -n -A25 "What went wrong" "$RUNNER_TEMP/gradle.log" | head -60
+            echo "::error::Gradle failed (details in the private log)"
+            exit 1
+          fi
+          grep -E "BUILD SUCCESSFUL|> Task :app:(bundle|assemble)Release" "$RUNNER_TEMP/gradle.log" || true
           cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/orbit.apk"
           cp app/build/outputs/bundle/release/app-release.aab "$RUNNER_TEMP/orbit.aab"
           ls -l "$RUNNER_TEMP"/orbit.apk "$RUNNER_TEMP"/orbit.aab
